@@ -1,0 +1,47 @@
+# Build artifacts
+/build/
+cmake-build-*/
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.out
+*.ptx
+*.cubin
+*.fatbin
+*.d
+compile_commands.json
+.cache/
+
+# Model weights & large binary dumps
+*.safetensors
+*.bin
+*.gguf
+*.ggml
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.npz
+*.npy
+/weights/
+/models/
+
+# Local oracle & host audit dumps
+/oracle_meta/
+/oracle/
+
+# Python / editor / OS junk
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
+*.log
