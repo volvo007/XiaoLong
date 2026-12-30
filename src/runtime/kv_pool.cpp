@@ -269,7 +269,7 @@ void KVPool::reset_slot(int slot_id) {
     h_slot_seq_len[static_cast<size_t>(slot_id)] = 0;
     h_slot_tokens[static_cast<size_t>(slot_id)].clear();
 
-    if (d_kv_page_tables || d_idx_page_tables || d_idx_tail_cache) {
+    if (d_kv_page_tables || d_idx_page_tables || d_idx_tail_cache || d_swa_rings) {
         cudaSetDevice(device_id);
         const int max_idx_pages_per_slot = max_pages_per_slot / 4;
         if (d_kv_page_tables) {
@@ -290,6 +290,16 @@ void KVPool::reset_slot(int slot_id) {
                              (static_cast<size_t>(l) * static_cast<size_t>(max_slots) +
                               static_cast<size_t>(slot_id)) * slot_tail_floats;
                 CUDA_CHECK(cudaMemset(dst, 0, slot_tail_floats * sizeof(float)));
+            }
+        }
+        if (d_swa_rings && swa_circular_cap > 0) {
+            const size_t slot_swa_bytes =
+                static_cast<size_t>(swa_circular_cap) * static_cast<size_t>(kFp8DsMlaBytesPerTok);
+            for (int l = 0; l < kNumSwaLayers; ++l) {
+                uint8_t* dst = d_swa_rings +
+                               (static_cast<size_t>(l) * static_cast<size_t>(max_slots) +
+                                static_cast<size_t>(slot_id)) * slot_swa_bytes;
+                CUDA_CHECK(cudaMemset(dst, 0, slot_swa_bytes));
             }
         }
     }

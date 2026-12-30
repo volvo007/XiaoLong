@@ -200,7 +200,8 @@ struct Hy41Engine::Impl {
         ClearPrefixCache  = 8,
         PreparePrefix     = 9,
         CommitPrefix      = 10,
-        Shutdown          = 11
+        Shutdown          = 11,
+        WipeBootWarmup    = 12
     };
 
     struct ForwardArgs {
@@ -1002,6 +1003,65 @@ struct Hy41Engine::Impl {
                 if (rslot >= 0 && rslot < rs.kv.max_slots) {
                     rs.kv.h_slot_tokens[static_cast<size_t>(rslot)].clear();
                 }
+            } else if (cmd == Cmd::WipeBootWarmup) {
+                CUDA_CHECK(cudaStreamSynchronize(rs.compute_stream));
+                CUDA_CHECK(cudaStreamSynchronize(rs.engram_stream));
+                if (rslot >= 0 && rslot < rs.kv.max_slots) {
+                    if (rs.kv.d_sparse_kv) {
+                        for (int32_t pg : rs.kv.h_kv_pt[static_cast<size_t>(rslot)]) {
+                            if (pg >= 0 && pg < rs.kv.num_sparse_pages) {
+                                for (int l = 0; l < kNumSparseLayers; ++l) {
+                                    uint8_t* dst = rs.kv.d_sparse_kv +
+                                                   (static_cast<size_t>(l) * rs.kv.num_sparse_pages +
+                                                    static_cast<size_t>(pg)) * kKvPageBytes;
+                                    CUDA_CHECK(cudaMemset(dst, 0, kKvPageBytes));
+                                }
+                            }
+                        }
+                    }
+                    if (rs.kv.d_idx_pool) {
+                        for (int32_t pg : rs.kv.h_idx_pt[static_cast<size_t>(rslot)]) {
+                            if (pg >= 0 && pg < rs.kv.num_idx_pages) {
+                                for (int l = 0; l < kNumSparseLayers; ++l) {
+                                    uint8_t* dst = rs.kv.d_idx_pool +
+                                                   (static_cast<size_t>(l) * rs.kv.num_idx_pages +
+                                                    static_cast<size_t>(pg)) * kIdxPoolPageBytes;
+                                    CUDA_CHECK(cudaMemset(dst, 0, kIdxPoolPageBytes));
+                                }
+                            }
+                        }
+                    }
+                    rs.kv.reset_slot(rslot);
+                    rs.kv.h_slot_tokens[static_cast<size_t>(rslot)].clear();
+                }
+                if (rs.scratch.d_decode_state) {
+                    CUDA_CHECK(cudaMemset(rs.scratch.d_decode_state, 0, sizeof(DeviceDecodeState)));
+                }
+                if (rs.scratch.d_dfly_topk_snap) {
+                    CUDA_CHECK(cudaMemset(rs.scratch.d_dfly_topk_snap, 0xFF,
+                                          static_cast<size_t>(kDflyNumLayers) * kIdxGroupBudget * sizeof(int32_t)));
+                }
+                if (rs.scratch.d_dfly_anchor_h) {
+                    CUDA_CHECK(cudaMemset(rs.scratch.d_dfly_anchor_h, 0,
+                                          static_cast<size_t>(kDflyBlockSize) * kHiddenSize * sizeof(uint16_t)));
+                }
+                if (rs.d_verify_h_all) {
+                    CUDA_CHECK(cudaMemset(rs.d_verify_h_all, 0,
+                                          static_cast<size_t>(kDflyBlockSize) * kHiddenSize * sizeof(uint16_t)));
+                }
+                if (rs.d_verify_topk_all) {
+                    CUDA_CHECK(cudaMemset(rs.d_verify_topk_all, 0xFF,
+                                          static_cast<size_t>(kDflyNumLayers) * kDflyBlockSize * kIdxGroupBudget * sizeof(int32_t)));
+                }
+                for (int s = 0; s < kNumEngramLayers; ++s) {
+                    rs.scratch.engram_stage[s].num_tokens = 0;
+                }
+                if (rs.h_decode_state) *rs.h_decode_state = DeviceDecodeState{};
+                if (rs.h_dfly_meta) *rs.h_dfly_meta = detail::DflyLaunchMeta{};
+                if (rs.h_out_tokens) std::memset(rs.h_out_tokens, 0, kDflyBlockSize * sizeof(int32_t));
+                if (rs.h_draft_tokens) std::memset(rs.h_draft_tokens, 0, kDflyBlockSize * sizeof(int32_t));
+                if (rs.h_draft_confs) std::memset(rs.h_draft_confs, 0, kDflyBlockSize * sizeof(float));
+                CUDA_CHECK(cudaDeviceSynchronize());
             } else if (cmd == Cmd::SetPrefixCache) {
                 if (iarg != 0) {
                     rs.kv.enable_prefix_cache(0, kSwaWindow);
@@ -1395,6 +1455,90 @@ int Hy41Engine::create(const RuntimeConfig& cfg, Hy41Engine** out_engine) {
     impl->threads_running = true;
     for (int r = 0; r < kWorldSizeTP2; ++r) {
         impl->rank_threads[r] = std::thread([impl, r]() { impl->rank_worker_loop(r); });
+    }
+
+    // Boot-time synthetic warmup & CUDA Graph pre-capture on slot 0:
+    //   Pre-warms SP2/TP2 cuBLASLt descriptors & PtxExpertDesc GPU tables and pre-captures
+    //   42L M=1 Decode, 5L DFly2.1 Draft, and 42L M=1+N Verify CUDA Graphs at boot so
+    //   Cold-Boot Request #1 executes with warm TTFT and zero mid-request lazy capture,
+    //   then wipes slot 0, prefix cache & runtime metrics back to spotless cold state!
+    if (cfg.use_cuda_graph() &&
+        cfg.max_model_len >= 64 &&
+        impl->ranks[0].kv.max_slots > 0 &&
+        impl->ranks[0].kv.num_sparse_pages >= 2 &&
+        impl->ranks[0].kv.num_idx_pages >= 1) {
+        const bool can_sp2_warm = cfg.enable_sp2_prefill &&
+                                  impl->ranks[0].weights.layers[0].sp2.valid &&
+                                  cfg.max_batch_tokens >= 256 &&
+                                  cfg.max_model_len >= 320 &&
+                                  impl->ranks[0].kv.num_sparse_pages >= 6 &&
+                                  impl->ranks[0].kv.num_idx_pages >= 2;
+        std::vector<int32_t> synth_toks(static_cast<size_t>(can_sp2_warm ? 256 : 16));
+        for (size_t i = 0; i < synth_toks.size(); ++i) {
+            synth_toks[i] = static_cast<int32_t>(512 + (i % 64));
+        }
+
+        int32_t warm_tok = 512;
+        int wrc = impl->run_tokens_locked(/*slot_id=*/0,
+                                          synth_toks.data(),
+                                          static_cast<int>(synth_toks.size()),
+                                          /*all_row_logits=*/false,
+                                          &warm_tok,
+                                          nullptr, nullptr, 0, nullptr);
+        if (wrc == 0 && can_sp2_warm && cfg.max_batch_tokens >= 16) {
+            wrc = impl->run_tokens_locked(/*slot_id=*/0,
+                                          synth_toks.data(),
+                                          16,
+                                          /*all_row_logits=*/false,
+                                          &warm_tok,
+                                          nullptr, nullptr, 0, nullptr);
+        }
+        if (wrc == 0) {
+            int32_t dec_tok = 512;
+            wrc = impl->run_tokens_locked(/*slot_id=*/0,
+                                          &warm_tok,
+                                          1,
+                                          /*all_row_logits=*/false,
+                                          &dec_tok,
+                                          nullptr, nullptr, 0, nullptr);
+            warm_tok = dec_tok;
+        }
+        if (wrc == 0 && cfg.use_dfly() && impl->ranks[0].weights.dfly.loaded) {
+            const int N = std::max(1, std::min(cfg.dfly_num_spec_tokens, kDflyMaxSlots));
+            Impl::DflyDraftArgs da;
+            da.slot_id = 0;
+            da.anchor_pos = impl->ranks[0].kv.h_slot_seq_len[0];
+            da.bonus_token = warm_tok;
+            da.num_spec = N;
+            da.compute_conf = false;
+            wrc = impl->dispatch_cmd_all(Impl::Cmd::DflyDraft, nullptr, &da);
+            if (wrc == 0) {
+                int32_t verify_in[kDflyBlockSize]{};
+                int32_t target_out[kDflyBlockSize]{};
+                verify_in[0] = warm_tok;
+                for (int i = 0; i < N; ++i) {
+                    verify_in[1 + i] = impl->ranks[0].h_draft_tokens[i];
+                }
+                wrc = impl->run_tokens_locked(/*slot_id=*/0,
+                                              verify_in,
+                                              1 + N,
+                                              /*all_row_logits=*/true,
+                                              target_out,
+                                              nullptr, nullptr, 0, nullptr);
+            }
+        }
+        if (wrc != 0) {
+            std::fprintf(stderr, "[HY41 Engine] Boot-time CUDA Graph pre-capture failed (%d)\n", wrc);
+            delete eng;
+            return wrc;
+        }
+
+        (void)impl->dispatch_cmd_all(Impl::Cmd::WipeBootWarmup, nullptr, nullptr, /*rslot=*/0);
+        (void)impl->dispatch_cmd_all(Impl::Cmd::ClearPrefixCache);
+        {
+            std::lock_guard<std::mutex> mlk(impl->metrics_mu);
+            impl->rt_metrics = RuntimeMetrics{};
+        }
     }
 
     *out_engine = eng;
@@ -1827,7 +1971,10 @@ int Hy41Engine::generate_stream(int slot_id,
         }
     }
 
-    if (impl_->prefix_cache_on) {
+    // Skip post-decode prefix-cache commit on long (> 1024-token) CoT generations so
+    // dense reasoning blocks never churn prompt prefix-cache capacity; short multi-turn /
+    // tool-call replies (<= 1024 tokens) remain cached for instant same-slot continuation.
+    if (impl_->prefix_cache_on && generated <= 1024) {
         (void)impl_->dispatch_cmd_all(Impl::Cmd::CommitPrefix, nullptr, nullptr, slot_id);
     }
 

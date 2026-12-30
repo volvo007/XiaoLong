@@ -723,6 +723,10 @@ p2p_pipe_copy_to_peer_kernel(const uint8_t* __restrict__ src,
             st_relaxed_sys_u8(dst + i, src[i]);
         }
     }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+    }
 }
 
 __global__ void p2p_pipe_signal_and_wait_ready_kernel(const uint32_t* __restrict__ self_ctrl,
@@ -734,6 +738,7 @@ __global__ void p2p_pipe_signal_and_wait_ready_kernel(const uint32_t* __restrict
     const uint32_t seq  = d_epoch[kEpochPipeSeq] + 1u;
     const uint32_t slot = (seq - 1u) % pipe_slots;
     if (do_signal) {
+        __threadfence_system();
         st_release_sys_u32(peer_ctrl + (kCtrlPipeReadyBase + slot) * kCtrlFlagStrideU32, seq);
     }
     if (do_wait) {
@@ -809,6 +814,7 @@ __global__ void p2p_pipe_signal_done_and_bump_kernel(uint32_t* __restrict__ peer
                                                      uint32_t pipe_slots) {
     const uint32_t seq  = d_epoch[kEpochPipeSeq] + 1u;
     const uint32_t slot = (seq - 1u) % pipe_slots;
+    __threadfence_system();
     st_release_sys_u32(peer_ctrl + (kCtrlPipeDoneBase + slot) * kCtrlFlagStrideU32, seq);
     d_epoch[kEpochPipeSeq] = seq;
 }
@@ -826,12 +832,17 @@ p2p_bcast_send_kernel(const int32_t* __restrict__ src,
     for (int i = tid; i < count; i += stride) {
         st_relaxed_sys_u32(dst + i, static_cast<uint32_t>(src[i]));
     }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+    }
 }
 
 __global__ void p2p_bcast_root_sync_kernel(const uint32_t* __restrict__ self_ctrl,
                                            uint32_t* __restrict__ peer_ctrl,
                                            uint32_t* __restrict__ d_epoch) {
     const uint32_t seq = d_epoch[kEpochBcastSeq] + 1u;
+    __threadfence_system();
     st_release_sys_u32(peer_ctrl + kCtrlBcastReadyIdx * kCtrlFlagStrideU32, seq);
     const uint32_t* done_flag = self_ctrl + kCtrlBcastDoneIdx * kCtrlFlagStrideU32;
     while (ld_acquire_sys_u32(done_flag) < seq) {
@@ -864,6 +875,7 @@ p2p_bcast_recv_copy_kernel(const uint32_t* __restrict__ self_ctrl,
 __global__ void p2p_bcast_recv_done_kernel(uint32_t* __restrict__ peer_ctrl,
                                            uint32_t* __restrict__ d_epoch) {
     const uint32_t seq = d_epoch[kEpochBcastSeq] + 1u;
+    __threadfence_system();
     st_release_sys_u32(peer_ctrl + kCtrlBcastDoneIdx * kCtrlFlagStrideU32, seq);
     d_epoch[kEpochBcastSeq] = seq;
 }
